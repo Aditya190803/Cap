@@ -4049,6 +4049,62 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn ns_probe_fixture_survives_a_file_ffmpeg_still_holds() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let fixture = ImportFixture::new(MP4_WITHOUT_AUDIO);
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(fixture.project.join("content/segments/segment-0/display.mp4"))
+            .unwrap();
+        drop(fixture);
+        drop(held);
+        drop(crate::import::IMPORT_TEST_LOCK.lock().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ns_probe_dropped_decoders_still_hold_the_display_file() {
+        let fixture = ImportFixture::new(MP4_WITHOUT_AUDIO);
+        let meta = RecordingMeta::load_for_project(&fixture.project).unwrap();
+        let studio = meta.studio_meta().unwrap();
+        let StudioRecordingMeta::MultipleSegments { inner } = studio else {
+            panic!("expected a multi-segment project");
+        };
+        let display = meta.path(&inner.segments[0].display.path);
+        let moved = display.with_extension("moved");
+        let mut held = 0;
+        for _ in 0..20 {
+            let decoders = cap_rendering::RecordingSegmentDecoders::new(
+                &meta,
+                studio,
+                cap_rendering::SegmentVideoPaths {
+                    display: display.clone(),
+                    camera: None,
+                },
+                0,
+                true,
+            )
+            .await
+            .unwrap();
+            assert!(
+                decoders
+                    .get_frames_initial(0.0, false, true, Default::default())
+                    .await
+                    .is_some()
+            );
+            drop(decoders);
+            match std::fs::rename(&display, &moved) {
+                Ok(()) => std::fs::rename(&moved, &display).unwrap(),
+                Err(error) if error.raw_os_error() == Some(32) => held += 1,
+                Err(error) => panic!("{error}"),
+            }
+        }
+        assert_eq!(held, 0, "{held}/20 renames right after dropping the decoders hit a sharing violation");
+    }
+
     #[test]
     fn mp4_append_preserves_existing_media_and_edits_made_during_conversion() {
         for source in [MP4_WITHOUT_AUDIO, MP4_WITH_AUDIO] {

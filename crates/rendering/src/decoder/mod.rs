@@ -206,6 +206,14 @@ impl SendableImageBuf {
         image_buf.as_deref().map(f)
     }
 
+    fn retained(&self) -> Option<R<cv::ImageBuf>> {
+        let image_buf = self
+            .image_buf
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        image_buf.as_ref().map(Clone::clone)
+    }
+
     fn raw_data(&self) -> &[u8] {
         self.raw_data.get_or_init(|| {
             let mut image_buf_guard = self
@@ -630,6 +638,13 @@ impl DecodedFrame {
         self.image_buf_backing
             .as_ref()
             .and_then(|backing| backing.with_image_buf(f))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn segmentation_pixel_buffer(&self) -> Option<R<cv::PixelBuf>> {
+        self.image_buf_backing
+            .as_ref()
+            .and_then(|backing| backing.retained())
     }
 
     #[cfg(target_os = "macos")]

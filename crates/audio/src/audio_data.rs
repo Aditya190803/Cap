@@ -9,6 +9,7 @@ use std::{
     ops::Range,
     path::Path,
     ptr::{self, NonNull},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use crate::cast_bytes_to_f32_slice;
@@ -311,6 +312,139 @@ impl AudioData {
             source_start_sample: 0,
             covered_source_end_sample: usize::MAX,
         }
+    }
+}
+
+pub fn waveform_peaks_from_file(
+    path: impl AsRef<Path>,
+    cancel: &AtomicBool,
+) -> Result<Vec<f32>, String> {
+    let path = path.as_ref();
+    let mut input = cap_enc_ffmpeg::decode_limit::open_input(path)
+        .map_err(|error| format!("Input Open / {error}"))?;
+    let stream = input
+        .streams()
+        .best(ffmpeg::media::Type::Audio)
+        .ok_or_else(|| "No Stream".to_string())?;
+    let stream_index = stream.index();
+    let mut decoder = avcodec::Context::from_parameters(stream.parameters())
+        .map_err(|error| format!("AudioData Parameters / {error}"))?
+        .decoder()
+        .audio()
+        .map_err(|error| format!("Set Parameters / {error}"))?;
+    let source_channels = decoder.channels().max(1);
+    if decoder.channel_layout().is_empty() {
+        decoder.set_channel_layout(ChannelLayout::default(source_channels as i32));
+    }
+    let channels = target_channels_for_source(source_channels);
+    let layout = ChannelLayout::default(i32::from(channels));
+    let mut resampler = resampling::Context::get_with(
+        decoder.format(),
+        decoder.channel_layout(),
+        decoder.rate(),
+        AudioData::SAMPLE_FORMAT,
+        layout,
+        AudioData::SAMPLE_RATE,
+        high_quality_resampler_options(),
+    )
+    .map_err(|error| format!("Resampler / {error}"))?;
+    let mut output = ResamplerOutput::new();
+    let mut decoded = FFAudio::empty();
+    let mut peaks = StreamingPeaks::new(channels);
+
+    for (packet_stream, packet) in input.packets() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+        if packet_stream.index() != stream_index {
+            continue;
+        }
+        decoder
+            .send_packet(&packet)
+            .map_err(|error| format!("Send Packet / {error}"))?;
+        while decoder.receive_frame(&mut decoded).is_ok() {
+            output.run(&mut resampler, &decoded)?;
+            peaks.push(output.samples()?);
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
+    decoder
+        .send_eof()
+        .map_err(|error| format!("Send EOF / {error}"))?;
+    while decoder.receive_frame(&mut decoded).is_ok() {
+        output.run(&mut resampler, &decoded)?;
+        peaks.push(output.samples()?);
+    }
+    for _ in 0..64 {
+        let Some(delay) = resampler.delay() else {
+            break;
+        };
+        let capacity = delay
+            .output
+            .max(1)
+            .saturating_add(16)
+            .min(i64::from(i32::MAX)) as usize;
+        let frame = output.prepare(&resampler, capacity);
+        let remaining = resampler
+            .flush(frame)
+            .map_err(|error| format!("Flush Resampler / {error}"))?;
+        let sample_count = output.frame.samples();
+        peaks.push(output.samples()?);
+        if remaining.is_none() || sample_count == 0 {
+            break;
+        }
+    }
+    Ok(peaks.finish())
+}
+
+struct StreamingPeaks {
+    block_samples: usize,
+    sum: f32,
+    count: usize,
+    peaks: Vec<f32>,
+}
+
+impl StreamingPeaks {
+    fn new(channels: u16) -> Self {
+        Self {
+            block_samples: AudioData::SAMPLE_RATE as usize / 10 * usize::from(channels),
+            sum: 0.0,
+            count: 0,
+            peaks: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, mut samples: &[f32]) {
+        while !samples.is_empty() {
+            let take = (self.block_samples - self.count).min(samples.len());
+            self.sum = samples[..take]
+                .iter()
+                .fold(self.sum, |sum, sample| sum + sample.abs());
+            self.count += take;
+            samples = &samples[take..];
+            if self.count == self.block_samples {
+                self.peaks.push(self.sum / self.block_samples as f32);
+                self.sum = 0.0;
+                self.count = 0;
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<f32> {
+        if self.count > 0 {
+            self.peaks.push(self.sum / self.count as f32);
+        }
+        for peak in &mut self.peaks {
+            *peak = if *peak > 0.0 {
+                20.0 * peak.log10()
+            } else {
+                -60.0
+            };
+        }
+        self.peaks
     }
 }
 
@@ -709,6 +843,11 @@ mod tests {
         let from_file = AudioData::from_file(&path).unwrap();
         assert_eq!(from_memory.channels(), 1);
         assert_eq!(from_memory.samples(), from_file.samples());
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            waveform_peaks_from_file(&path, &cancel).unwrap(),
+            crate::waveform_peaks([from_file.samples()], from_file.channels())
+        );
         assert!((from_memory.sample_count() as i64 - 24_000).abs() < 480);
         assert!(AudioData::from_memory(b"not audio").is_err());
         let _ = AudioData::from_memory(&bytes[..bytes.len() / 3]);

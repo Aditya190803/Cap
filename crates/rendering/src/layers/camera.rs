@@ -398,10 +398,7 @@ impl CameraLayer {
         let is_same_frame = self
             .last_frame_storage
             .as_ref()
-            .is_some_and(|last| last.matches(&frame_storage))
-            || self
-                .last_recording_time
-                .is_some_and(|last| (last - recording_time).abs() < 0.001);
+            .is_some_and(|last| last.matches(&frame_storage));
 
         if !is_same_frame {
             let next_texture = 1 - self.current_texture;
@@ -437,26 +434,80 @@ impl CameraLayer {
                     );
                 }
                 PixelFormat::Nv12 => {
-                    #[cfg(target_os = "macos")]
-                    let converted_into_frame = {
-                        let imports = camera_frame.iosurface_imports();
-                        frame_source = camera_frame
-                            .with_image_buf(|image_buf| {
-                                self.yuv_converter
-                                    .convert_nv12_from_iosurface_into(
-                                        device,
-                                        encoder,
-                                        image_buf,
-                                        &self.frame_texture_views[next_texture],
-                                        imports.as_deref(),
-                                    )
-                                    .ok()
-                            })
-                            .flatten();
-                        frame_source.is_some()
+                    #[cfg(target_os = "windows")]
+                    let d3d11_zero_copy_succeeded = {
+                        let mut succeeded = false;
+                        if let (Some(y_handle), Some(uv_handle)) = (
+                            camera_frame.d3d11_y_handle(),
+                            camera_frame.d3d11_uv_handle(),
+                        ) && self
+                            .yuv_converter
+                            .convert_nv12_from_d3d11_shared_handles(
+                                device,
+                                queue,
+                                y_handle,
+                                uv_handle,
+                                frame_size.x,
+                                frame_size.y,
+                            )
+                            .is_ok()
+                            && self.yuv_converter.output_texture().is_some()
+                        {
+                            self.copy_from_yuv_output_to_encoder(encoder, next_texture, frame_size);
+                            succeeded = true;
+                        }
+                        succeeded
                     };
-                    #[cfg(not(target_os = "macos"))]
-                    let converted_into_frame = false;
+                    #[cfg(target_os = "windows")]
+                    let converted_into_frame = if d3d11_zero_copy_succeeded {
+                        true
+                    } else {
+                        #[cfg(target_os = "macos")]
+                        let iosurface_converted = {
+                            let imports = camera_frame.iosurface_imports();
+                            frame_source = camera_frame
+                                .with_image_buf(|image_buf| {
+                                    self.yuv_converter
+                                        .convert_nv12_from_iosurface_into(
+                                            device,
+                                            encoder,
+                                            image_buf,
+                                            &self.frame_texture_views[next_texture],
+                                            imports.as_deref(),
+                                        )
+                                        .ok()
+                                })
+                                .flatten();
+                            frame_source.is_some()
+                        };
+                        #[cfg(not(target_os = "macos"))]
+                        let iosurface_converted = false;
+                        iosurface_converted
+                    };
+                    #[cfg(not(target_os = "windows"))]
+                    let converted_into_frame = {
+                        #[cfg(target_os = "macos")]
+                        let iosurface_converted = {
+                            let imports = camera_frame.iosurface_imports();
+                            frame_source = camera_frame
+                                .with_image_buf(|image_buf| {
+                                    self.yuv_converter
+                                        .convert_nv12_from_iosurface_into(
+                                            device,
+                                            encoder,
+                                            image_buf,
+                                            &self.frame_texture_views[next_texture],
+                                            imports.as_deref(),
+                                        )
+                                        .ok()
+                                })
+                                .flatten();
+                            frame_source.is_some()
+                        };
+                        #[cfg(not(target_os = "macos"))]
+                        let iosurface_converted = false;
+                        iosurface_converted
+                    };
 
                     if !converted_into_frame {
                         if let Err(e) = self.yuv_converter.prepare_for_dimensions(
@@ -471,7 +522,7 @@ impl CameraLayer {
                         // Submitted on its own ahead of `encoder`, so queue order
                         // still has the conversion land before the copy below.
                         #[cfg(target_os = "linux")]
-                        let iosurface_converted = camera_frame.cuda_nv12().is_some_and(|cuda| {
+                        let cuda_converted = camera_frame.cuda_nv12().is_some_and(|cuda| {
                             self.yuv_converter
                                 .convert_nv12_cuda(device, queue, cuda)
                                 .inspect_err(|error| {
@@ -480,9 +531,9 @@ impl CameraLayer {
                                 .is_ok()
                         });
                         #[cfg(not(target_os = "linux"))]
-                        let iosurface_converted = false;
+                        let cuda_converted = false;
 
-                        if iosurface_converted && self.yuv_converter.output_texture().is_some() {
+                        if cuda_converted && self.yuv_converter.output_texture().is_some() {
                             self.copy_from_yuv_output_to_encoder(encoder, next_texture, frame_size);
                         } else if let (Some(y_data), Some(uv_data)) =
                             (camera_frame.y_plane(), camera_frame.uv_plane())
@@ -545,8 +596,6 @@ impl CameraLayer {
             self.last_recording_time = Some(recording_time);
             self.last_frame_storage = Some(frame_storage);
             self.current_texture = next_texture;
-        } else {
-            self.last_recording_time = Some(recording_time);
         }
     }
 
@@ -605,6 +654,21 @@ impl CameraLayer {
             output_generation: processor_generation,
         });
         self.blur_active = true;
+    }
+
+    pub fn has_cached_shared_blur(
+        &self,
+        processor: &cap_camera_effects::BlurProcessor,
+        mode: cap_camera_effects::BlurMode,
+    ) -> bool {
+        self.blur_cache.is_some_and(|entry| {
+            entry.texture_idx == self.current_texture
+                && entry.mode == mode
+                && self
+                    .last_recording_time
+                    .is_some_and(|time| (entry.recording_time - time).abs() < 0.001)
+                && entry.output_generation == processor.output_generation()
+        }) && self.blur_bind_group.is_some()
     }
 
     pub fn copy_to_texture(&mut self, _encoder: &mut wgpu::CommandEncoder) {}

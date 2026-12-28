@@ -116,7 +116,7 @@ pub fn analyze(
         ffmpeg::format::Pixel::GRAY8,
         width,
         height,
-        ffmpeg::software::scaling::flag::Flags::AREA,
+        ffmpeg::software::scaling::flag::Flags::FAST_BILINEAR,
     )
     .map_err(|e| format!("create scaler: {e}"))?;
 
@@ -124,6 +124,7 @@ pub fn analyze(
     let mut detector = HoverDetector::new(width as usize, height as usize);
     let mut decoded = ffmpeg::frame::Video::empty();
     let mut gray = ffmpeg::frame::Video::empty();
+    let mut luma = Vec::with_capacity(width as usize * height as usize);
     let mut drain = |decoder: &mut ffmpeg::decoder::Video,
                      detector: &mut HoverDetector|
      -> Result<(), String> {
@@ -135,7 +136,7 @@ pub fn analyze(
             let video_secs = ticks as f64 * seconds_per_tick;
             let time_ms = video_secs * 1000.0 + cursor_offset_ms;
             let stride = gray.stride(0);
-            let mut luma = Vec::with_capacity(width as usize * height as usize);
+            luma.clear();
             for row in gray.data(0).chunks(stride).take(height as usize) {
                 luma.extend_from_slice(&row[..width as usize]);
             }
@@ -144,7 +145,9 @@ pub fn analyze(
                 (px >= 0.0 && py >= 0.0 && px < f64::from(width) && py < f64::from(height))
                     .then_some((px as usize, py as usize))
             });
-            detector.push(time_ms, luma, position, pointer.busy(time_ms));
+            let busy = pointer.busy(time_ms);
+            detector.push(time_ms, std::mem::take(&mut luma), position, busy);
+            luma = detector.take_luma_buffer(width as usize * height as usize);
             progress((video_secs / duration_secs).clamp(0.0, 1.0) as f32);
         }
         Ok(())
@@ -332,6 +335,7 @@ struct HoverDetector {
     max_shift: i32,
     still_pointer: f32,
     frames: VecDeque<Frame>,
+    luma_pool: Vec<Vec<u8>>,
     first_index: usize,
     burst: Option<Burst>,
     last_active_ms: Option<f64>,
@@ -356,6 +360,7 @@ impl HoverDetector {
             max_shift: (MAX_SHIFT * scale).round() as i32,
             still_pointer: STILL_POINTER * scale,
             frames: VecDeque::with_capacity(RING_FRAMES),
+            luma_pool: Vec::new(),
             first_index: 0,
             burst: None,
             last_active_ms: None,
@@ -365,6 +370,15 @@ impl HoverDetector {
 
     fn frame(&self, index: usize) -> Option<&Frame> {
         self.frames.get(index.checked_sub(self.first_index)?)
+    }
+
+    fn take_luma_buffer(&mut self, capacity: usize) -> Vec<u8> {
+        let mut buffer = self.luma_pool.pop().unwrap_or_default();
+        buffer.clear();
+        if buffer.capacity() < capacity {
+            buffer.reserve(capacity);
+        }
+        buffer
     }
 
     fn push(&mut self, time_ms: f64, luma: Vec<u8>, pointer: Option<(usize, usize)>, busy: bool) {
@@ -388,7 +402,10 @@ impl HoverDetector {
 
         let index = self.first_index + self.frames.len();
         if self.frames.len() == RING_FRAMES {
-            self.frames.pop_front();
+            if let Some(mut previous) = self.frames.pop_front() {
+                previous.luma.clear();
+                self.luma_pool.push(previous.luma);
+            }
             self.first_index += 1;
         }
         let active = frame.active;
@@ -583,13 +600,14 @@ impl HoverDetector {
         if base < 0.5 {
             return false;
         }
-        let mut best = base;
         for shift in (1..=self.max_shift).filter(|s| *s <= 8 || s % 2 == 0) {
             for (dx, dy) in [(0, shift), (0, -shift), (shift, 0), (-shift, 0)] {
-                best = best.min(self.mean_difference(&a.luma, &b.luma, cx, cy, dx, dy));
+                if self.mean_difference(&a.luma, &b.luma, cx, cy, dx, dy) < base * SCROLL_RATIO {
+                    return true;
+                }
             }
         }
-        best < base * SCROLL_RATIO
+        false
     }
 }
 

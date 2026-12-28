@@ -10513,6 +10513,19 @@ impl RendererLayers {
             return;
         };
 
+        let selected_camera_has_cached_blur = if self.camera.source_texture_for_blur().is_some() {
+            self.camera.has_cached_shared_blur(processor, mode)
+        } else {
+            self.camera_only.has_cached_shared_blur(processor, mode)
+        };
+        if selected_camera_has_cached_blur {
+            self.camera.attach_shared_blur(device, processor, mode);
+            if mode != cap_camera_effects::BlurMode::Remove {
+                self.camera_only.attach_shared_blur(device, processor, mode);
+            }
+            return;
+        }
+
         let source_texture = self
             .camera
             .source_texture_for_blur()
@@ -10547,6 +10560,7 @@ impl RendererLayers {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         mode: cap_camera_effects::BlurMode,
+        #[cfg(target_os = "macos")] segmentation_source: Option<cidre::arc::R<cidre::cv::PixelBuf>>,
     ) {
         if self.camera.source_texture_for_blur().is_none()
             && self.camera_only.source_texture_for_blur().is_none()
@@ -10561,6 +10575,19 @@ impl RendererLayers {
         let Some(processor) = self.camera_blur_processor.as_mut() else {
             return;
         };
+
+        let selected_camera_has_cached_blur = if self.camera.source_texture_for_blur().is_some() {
+            self.camera.has_cached_shared_blur(processor, mode)
+        } else {
+            self.camera_only.has_cached_shared_blur(processor, mode)
+        };
+        if selected_camera_has_cached_blur {
+            self.camera.attach_shared_blur(device, processor, mode);
+            if mode != cap_camera_effects::BlurMode::Remove {
+                self.camera_only.attach_shared_blur(device, processor, mode);
+            }
+            return;
+        }
 
         let source_texture = self
             .camera
@@ -10578,6 +10605,10 @@ impl RendererLayers {
             .or_else(|| self.camera_only.source_time_for_blur())
         {
             processor.set_frame_time(time);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(source) = segmentation_source {
+            processor.set_segmentation_source(source);
         }
         // YUV conversion in the caller's encoder must complete before segmentation reads this frame.
         let pending = std::mem::replace(
@@ -10839,11 +10870,18 @@ impl RendererLayers {
 
         let start = Instant::now();
         if let Some(mode) = uniforms.camera_background_effect_mode() {
+            #[cfg(target_os = "macos")]
+            let segmentation_source = segment_frames
+                .camera_frame
+                .as_ref()
+                .and_then(crate::decoder::DecodedFrame::segmentation_pixel_buffer);
             self.run_shared_camera_blur_with_encoder(
                 &constants.device,
                 &constants.queue,
                 encoder,
                 mode,
+                #[cfg(target_os = "macos")]
+                segmentation_source,
             );
         }
         timings.camera_blur_prepare_duration = start.elapsed();
